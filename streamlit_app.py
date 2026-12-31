@@ -15,35 +15,44 @@ DATA_FILE = BASE_DIR / "mapreduce_output.txt"
 
 
 @st.cache_data
-def load_mapreduce_data(file_path: Path) -> tuple[pd.DataFrame, int]:
-    """Read and parse Hadoop MapReduce output into a structured DataFrame."""
-    if not file_path.exists():
-        return pd.DataFrame(columns=["type", "name", "value"]), 0
-
+def parse_mapreduce_lines(lines: list[str]) -> tuple[pd.DataFrame, int]:
+    """Parse Hadoop MapReduce output lines into a structured DataFrame."""
     records = []
     skipped_lines = 0
 
-    with file_path.open("r", encoding="utf-8") as file:
-        for line in file:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                key, value = stripped.split("\t", 1)
-                category, name = key.split("|", 1)
-                records.append({
-                    "type": category.strip(),
-                    "name": name.strip(),
-                    "value": int(value.strip()),
-                })
-            except ValueError:
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            key, value = stripped.split("\t", 1)
+            category, name = key.split("|", 1)
+            if not category.strip() or not name.strip():
                 skipped_lines += 1
                 continue
+            records.append({
+                "type": category.strip(),
+                "name": name.strip(),
+                "value": int(value.strip()),
+            })
+        except ValueError:
+            skipped_lines += 1
+            continue
 
     if not records:
         return pd.DataFrame(columns=["type", "name", "value"]), skipped_lines
 
     return pd.DataFrame(records), skipped_lines
+
+
+@st.cache_data
+def load_mapreduce_data(file_path: Path) -> tuple[pd.DataFrame, int]:
+    """Read and parse Hadoop MapReduce output from disk."""
+    if not file_path.exists():
+        return pd.DataFrame(columns=["type", "name", "value"]), 0
+
+    with file_path.open("r", encoding="utf-8", errors="replace") as file:
+        return parse_mapreduce_lines(file.readlines())
 
 
 def get_data(df: pd.DataFrame, record_type: str) -> pd.DataFrame:
@@ -53,7 +62,7 @@ def get_data(df: pd.DataFrame, record_type: str) -> pd.DataFrame:
     return df[df["type"] == record_type].copy()
 
 
-def prepare_analytics(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+def prepare_analytics(df: pd.DataFrame, decline_threshold: float = 10.0) -> dict[str, pd.DataFrame]:
     """Compute all analytical DataFrames matching dashboard.py logic."""
     stores = get_data(df, "STORE").sort_values("value", ascending=False)
     stores = stores.rename(columns={"name": "store", "value": "revenue"})
@@ -89,7 +98,7 @@ def prepare_analytics(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
             / daily["previous_revenue"]
             * 100
         )
-        alerts = daily[daily["decline_percent"] > 10].copy()
+        alerts = daily[daily["decline_percent"] > decline_threshold].copy()
     else:
         daily["previous_revenue"] = pd.Series(dtype="float64")
         daily["decline_percent"] = pd.Series(dtype="float64")
@@ -117,7 +126,10 @@ def format_currency(value: float | int) -> str:
     return f"${value:,.0f}"
 
 
-def render_executive_overview(analytics: dict[str, pd.DataFrame]) -> None:
+def render_executive_overview(
+    analytics: dict[str, pd.DataFrame],
+    decline_threshold: float = 10.0,
+) -> None:
     st.header("Executive Overview")
     st.caption("High-level retail performance metrics derived from Hadoop MapReduce output.")
 
@@ -138,7 +150,7 @@ def render_executive_overview(analytics: dict[str, pd.DataFrame]) -> None:
     col2.metric("Stores", f"{num_stores:,}")
     col3.metric("Products", f"{num_products:,}")
     col4.metric("Categories", f"{num_categories:,}")
-    col5.metric("Sales Decline Alerts (>10%)", f"{num_alerts:,}")
+    col5.metric(f"Sales Decline Alerts (>{decline_threshold:.0f}%)", f"{num_alerts:,}")
 
     st.divider()
 
@@ -157,7 +169,7 @@ def render_executive_overview(analytics: dict[str, pd.DataFrame]) -> None:
         st.plotly_chart(fig, use_container_width=True)
 
 
-def render_store_analytics(analytics: dict[str, pd.DataFrame]) -> None:
+def render_store_analytics(analytics: dict[str, pd.DataFrame], top_n: int = 10) -> None:
     st.header("Store Analytics")
     stores = analytics["stores"]
 
@@ -165,14 +177,15 @@ def render_store_analytics(analytics: dict[str, pd.DataFrame]) -> None:
         st.info("No store revenue records available.")
         return
 
-    top_10 = stores.head(10)
-    bottom_10 = stores.tail(10).sort_values("revenue", ascending=True)
+    n = min(top_n, len(stores))
+    top_stores = stores.head(n)
+    bottom_stores = stores.tail(n).sort_values("revenue", ascending=True)
 
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("Top 10 Stores by Revenue")
+        st.subheader(f"Top {n} Stores by Revenue")
         fig_top = px.bar(
-            top_10,
+            top_stores,
             x="store",
             y="revenue",
             labels={"store": "Store", "revenue": "Revenue ($)"},
@@ -182,9 +195,9 @@ def render_store_analytics(analytics: dict[str, pd.DataFrame]) -> None:
         st.plotly_chart(fig_top, use_container_width=True)
 
     with col2:
-        st.subheader("Bottom 10 Stores by Revenue")
+        st.subheader(f"Bottom {n} Stores by Revenue")
         fig_bottom = px.bar(
-            bottom_10,
+            bottom_stores,
             x="store",
             y="revenue",
             labels={"store": "Store", "revenue": "Revenue ($)"},
@@ -201,7 +214,7 @@ def render_store_analytics(analytics: dict[str, pd.DataFrame]) -> None:
     )
 
 
-def render_product_analytics(analytics: dict[str, pd.DataFrame]) -> None:
+def render_product_analytics(analytics: dict[str, pd.DataFrame], top_n: int = 10) -> None:
     st.header("Product Analytics")
     products = analytics["products"]
 
@@ -209,11 +222,12 @@ def render_product_analytics(analytics: dict[str, pd.DataFrame]) -> None:
         st.info("No product records available.")
         return
 
-    top_products = products.head(10)
+    n = min(top_n, len(products))
+    top_products = products.head(n)
 
     col1, col2 = st.columns(2)
     with col1:
-        st.subheader("Top 10 Products by Revenue")
+        st.subheader(f"Top {n} Products by Revenue")
         fig_rev = px.bar(
             top_products,
             x="product",
@@ -225,7 +239,7 @@ def render_product_analytics(analytics: dict[str, pd.DataFrame]) -> None:
         st.plotly_chart(fig_rev, use_container_width=True)
 
     with col2:
-        st.subheader("Top 10 Products by Quantity Sold")
+        st.subheader(f"Top {n} Products by Quantity Sold")
         fig_qty = px.bar(
             top_products.sort_values("quantity", ascending=False),
             x="product",
@@ -324,9 +338,12 @@ def render_time_analytics(analytics: dict[str, pd.DataFrame]) -> None:
         st.plotly_chart(fig_hourly, use_container_width=True)
 
 
-def render_decline_monitoring(analytics: dict[str, pd.DataFrame]) -> None:
+def render_decline_monitoring(
+    analytics: dict[str, pd.DataFrame],
+    decline_threshold: float = 10.0,
+) -> None:
     st.header("Sales Decline Monitoring")
-    st.caption("Monitors day-over-day revenue drops exceeding 10%.")
+    st.caption(f"Monitors day-over-day revenue drops exceeding {decline_threshold:.1f}%.")
 
     daily = analytics["daily"]
     alerts = analytics["alerts"]
@@ -336,9 +353,11 @@ def render_decline_monitoring(analytics: dict[str, pd.DataFrame]) -> None:
         return
 
     if alerts.empty:
-        st.success("No sales decline alerts detected. No day-over-day revenue drop exceeded 10%.")
+        st.success(
+            f"No sales decline alerts detected. No day-over-day revenue drop exceeded {decline_threshold:.1f}%."
+        )
     else:
-        st.warning(f"{len(alerts)} sales decline alert(s) detected (>10% drop).")
+        st.warning(f"{len(alerts)} sales decline alert(s) detected (>{decline_threshold:.1f}% drop).")
         st.dataframe(
             alerts[["date", "previous_revenue", "revenue", "decline_percent"]].style.format({
                 "previous_revenue": "${:,.0f}",
@@ -378,35 +397,77 @@ def main() -> None:
         ],
     )
 
-    if not DATA_FILE.exists():
-        st.error(
-            f"MapReduce output file not found at `{DATA_FILE.name}`. "
-            "Ensure `mapreduce_output.txt` is present in the repository root."
-        )
-        return
+    st.sidebar.divider()
+    st.sidebar.subheader("Dynamic Input & Filters")
 
-    df, skipped_lines = load_mapreduce_data(DATA_FILE)
+    data_source = st.sidebar.radio(
+        "Data Source",
+        ["Default (mapreduce_output.txt)", "Upload Custom Output (.txt)"],
+    )
+
+    uploaded_file = None
+    if data_source == "Upload Custom Output (.txt)":
+        uploaded_file = st.sidebar.file_uploader(
+            "Upload MapReduce Output",
+            type=["txt"],
+            help="Expected format per line: TYPE|NAME<TAB>INTEGER_VALUE",
+        )
+
+    decline_threshold = st.sidebar.slider(
+        "Decline Alert Threshold (%)",
+        min_value=1.0,
+        max_value=50.0,
+        value=10.0,
+        step=1.0,
+    )
+    top_n = st.sidebar.slider(
+        "Top/Bottom N Items",
+        min_value=3,
+        max_value=25,
+        value=10,
+        step=1,
+    )
+
+    if data_source == "Upload Custom Output (.txt)":
+        if uploaded_file is None:
+            st.info("Upload a `.txt` MapReduce output file in the sidebar to begin.")
+            return
+        try:
+            raw_text = uploaded_file.getvalue().decode("utf-8")
+        except UnicodeDecodeError:
+            st.error("Invalid file encoding. Please upload a UTF-8 encoded `.txt` file.")
+            return
+        df, skipped_lines = parse_mapreduce_lines(raw_text.splitlines())
+    else:
+        if not DATA_FILE.exists():
+            st.error(
+                f"MapReduce output file not found at `{DATA_FILE.name}`. "
+                "Ensure `mapreduce_output.txt` is present in the repository root."
+            )
+            return
+        df, skipped_lines = load_mapreduce_data(DATA_FILE)
+
     if df.empty:
-        st.warning("`mapreduce_output.txt` is empty or contains no valid records.")
+        st.warning("No valid MapReduce records found. Expected format: `TYPE|NAME<TAB>INTEGER_VALUE`.")
         return
 
     if skipped_lines > 0:
-        st.sidebar.info(f"Skipped {skipped_lines} malformed line(s) during parsing.")
+        st.sidebar.warning(f"Skipped {skipped_lines} malformed line(s) during validation.")
 
-    analytics = prepare_analytics(df)
+    analytics = prepare_analytics(df, decline_threshold=decline_threshold)
 
     if section == "Executive Overview":
-        render_executive_overview(analytics)
+        render_executive_overview(analytics, decline_threshold=decline_threshold)
     elif section == "Store Analytics":
-        render_store_analytics(analytics)
+        render_store_analytics(analytics, top_n=top_n)
     elif section == "Product Analytics":
-        render_product_analytics(analytics)
+        render_product_analytics(analytics, top_n=top_n)
     elif section == "Category Analytics":
         render_category_analytics(analytics)
     elif section == "Time-Based Analytics":
         render_time_analytics(analytics)
     elif section == "Sales Decline Monitoring":
-        render_decline_monitoring(analytics)
+        render_decline_monitoring(analytics, decline_threshold=decline_threshold)
 
 
 if __name__ == "__main__":
